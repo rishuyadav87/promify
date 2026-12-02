@@ -145,11 +145,38 @@ export async function confirmPayment(details: {
   paymentId: string;
   signature: string;
 }): Promise<{ error: string | null }> {
-  // Razorpay's documented check: HMAC-SHA256 of "order_id|payment_id"
+  // Step 1: verify the caller is the brand who owns this campaign.
+  // The HMAC below proves the payment is real, but it doesn't prove the
+  // caller has the right to confirm it -- anyone with a valid orderId/
+  // paymentId/signature triple (e.g. from a shared device or log) could
+  // otherwise call this action.
+  const supabase = createClient();
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+  if (!user) return { error: "You need to be signed in." };
+
+  const { data: campaign } = await supabase
+    .from("campaigns")
+    .select("id, brand_id, creator_id, price")
+    .eq("id", details.campaignId)
+    .maybeSingle();
+  if (!campaign) return { error: "Campaign not found." };
+
+  const { data: brand } = await supabase
+    .from("brands")
+    .select("id")
+    .eq("user_id", user.id)
+    .maybeSingle();
+  if (!brand || brand.id !== campaign.brand_id) {
+    return { error: "Only the brand who owns this campaign can confirm payment." };
+  }
+
+  // Step 2: Razorpay's documented check: HMAC-SHA256 of "order_id|payment_id"
   // using your key secret must equal the signature it sent back. Only
   // someone holding RAZORPAY_KEY_SECRET (Razorpay, or this server) could
   // produce a signature that matches -- so a match is proof the payment
-  // is real, regardless of who is calling this function.
+  // is real.
   const expectedSignature = crypto
     .createHmac("sha256", process.env.RAZORPAY_KEY_SECRET!)
     .update(`${details.orderId}|${details.paymentId}`)
@@ -178,7 +205,17 @@ export async function confirmPayment(details: {
 
   if (error) return { error: error.message };
 
+  // Notify the creator so they know to post their content.
+  // Import inline to avoid circular dependency with notifications.ts.
+  const { notifyCreatorPaymentReceived } = await import("@/lib/notifications");
+  await notifyCreatorPaymentReceived({
+    campaignId: details.campaignId,
+    brandId: campaign.brand_id,
+    creatorId: campaign.creator_id,
+    amount: campaign.price,
+  });
+
   revalidatePath(`/dashboard/brand/campaigns/${details.campaignId}`);
   revalidatePath(`/dashboard/creator/campaigns/${details.campaignId}`);
   return { error: null };
-}
+}

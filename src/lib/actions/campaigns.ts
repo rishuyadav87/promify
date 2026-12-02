@@ -261,12 +261,30 @@ export async function confirmSatisfaction(
     return { error: "This campaign isn't in a state that can be confirmed." };
   }
 
+  // Guard: a payout record must never be created for a campaign that was
+  // never paid. The state machine only allows 'completed' from post-payment
+  // statuses in the normal flow, but this is a direct server action that
+  // can be called outside of the UI, so we verify here too (same defense-
+  // in-depth principle as the submitContent payment check).
+  const { data: paidPayment } = await supabase
+    .from("payments")
+    .select("id")
+    .eq("campaign_id", campaignId)
+    .eq("status", "paid")
+    .maybeSingle();
+  if (!paidPayment) {
+    return {
+      error:
+        "This campaign hasn't been paid for yet — payout cannot be released.",
+    };
+  }
+
   // Once Razorpay Route is available (see 0023 migration + chat decision
   // on RBI turnover thresholds), this is the natural place to also
   // trigger a real, automatic payout. Until then, this creates the
   // 'pending' record an admin actions manually from
   // /dashboard/admin/payouts.
-   const { error } = await supabase
+  const { error } = await supabase
     .from("campaigns")
     .update({ status: "completed" })
     .eq("id", campaignId);
@@ -296,6 +314,9 @@ export async function openDispute(
       error: "Please describe the issue in a bit more detail (10+ characters).",
     };
   }
+  if (reason.length > 2000) {
+    return { error: "Please keep your description under 2000 characters." };
+  }
 
   const resolved = await resolveParty(campaignId);
   if ("error" in resolved) return { error: resolved.error ?? null };
@@ -303,6 +324,36 @@ export async function openDispute(
 
   if (!(ACTIVE_STATUSES as readonly string[]).includes(campaign.status)) {
     return { error: "This campaign isn't in a state that can be disputed." };
+  }
+
+  // Guard: disputes only make sense when money is already held. Without a
+  // paid payment there is nothing to refund if the brand wins, and
+  // ensurePayoutRecord would create a payout for money never collected if
+  // the creator won. Check here as the server-side gate — the UI already
+  // hides the dispute form until payment is confirmed.
+  const { data: paidPayment } = await supabase
+    .from("payments")
+    .select("id")
+    .eq("campaign_id", campaignId)
+    .eq("status", "paid")
+    .maybeSingle();
+  if (!paidPayment) {
+    return {
+      error:
+        "A dispute can only be raised after payment has been confirmed.",
+    };
+  }
+
+  // Guard: prevent duplicate disputes on the same campaign (double-submit,
+  // slow connection, etc.). A single open dispute is all an admin can
+  // meaningfully act on at once.
+  const { data: existingDispute } = await supabase
+    .from("disputes")
+    .select("id")
+    .eq("campaign_id", campaignId)
+    .maybeSingle();
+  if (existingDispute) {
+    return { error: "A dispute has already been raised on this campaign." };
   }
 
   // Insert the dispute record first, then move the campaign into
@@ -315,7 +366,7 @@ export async function openDispute(
     .insert({ campaign_id: campaignId, reason });
   if (disputeError) return { error: disputeError.message };
 
-   const { error: statusError } = await supabase
+  const { error: statusError } = await supabase
     .from("campaigns")
     .update({ status: "disputed" })
     .eq("id", campaignId);

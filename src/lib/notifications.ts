@@ -209,3 +209,44 @@ export async function notifyIfDisputeResolved(details: {
     }
   }
 }
+
+// Sent to the creator right after a brand's payment is confirmed (both
+// the browser-side fast path in confirmPayment and the webhook backup).
+// Without this the creator has no signal that they should now go post
+// their content, which would cause campaigns to auto-complete without any
+// content ever being submitted.
+export async function notifyCreatorPaymentReceived(details: {
+  campaignId: string;
+  brandId: string;
+  creatorId: string;
+  amount: number;
+}) {
+  const { creator, brand } = await resolveCampaignParties(
+    details.brandId,
+    details.creatorId,
+  );
+  if (!creator?.user_id) return;
+  const email = await getUserEmail(creator.user_id);
+  if (!email) return;
+  const brandName = brand?.company_name ?? "The brand";
+  await sendEmail({
+    to: email,
+    subject: `Payment confirmed — time to post your content`,
+    text: `${brandName} has paid ₹${details.amount.toLocaleString("en-IN")} for your campaign. You can now submit your post URL to start the measurement window.\n\nGo here to submit: ${APP_URL}/dashboard/creator/campaigns/${details.campaignId}`,
+  });
+}
+
+// Sent to the creator when an admin records a manual UPI payout.
+export async function notifyCreatorPayoutSent(details: {
+  creatorUserId: string;
+  amount: number;
+  reference: string;
+}) {
+  const email = await getUserEmail(details.creatorUserId);
+  if (!email) return;
+  await sendEmail({
+    to: email,
+    subject: "Your payout has been sent",
+    text: `Your payout of ₹${details.amount.toLocaleString("en-IN")} has been sent to your UPI ID.\n\nUTR/reference: ${details.reference}\n\nIf you don't see the money within 24 hours, contact support@juncture.co.in.`,
+  });
+}
